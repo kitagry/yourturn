@@ -47,6 +47,27 @@ Without a file, it uses the first that exists of `./ACTIONS.md`,
 | `--reply-delay 5s` | How long a reply can be undone (`u`) before it is sent |
 | `--version` | Print the version |
 
+### Blocked work
+
+Put `🚧 ` immediately after the ID of a 🔴, 🟠 or 🟢 question when a
+decision can unblock work. For example:
+
+```markdown
+- **🔴 1 Review the release notes?**
+- **🟠 demo#3 🚧 Publishing needs a signing key. Can the release owner approve [access](https://example.org/request)?**
+```
+
+The second question also appears at the top under **🚧 作業を止めている原因**.
+Press `g` to return there. Links and `R` work in either location. Counts and
+search include each item once. Waiting and completed items stay out of this group.
+
+A successful send hides the shortcut for that question across restarts.
+The sent history stores the marked title with the reply. A changed question
+under the same ID gets a new shortcut, with earlier replies labeled in the
+regular list. Failed sends leave the shortcut available for retry with `R`.
+Remove the marker in the source when answered. To ask the identical question
+again, close the old item and use a new ID.
+
 ### Keys
 
 | Key | |
