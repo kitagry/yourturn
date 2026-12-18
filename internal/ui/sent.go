@@ -12,8 +12,9 @@ import (
 const sentTTL = 14 * 24 * time.Hour
 
 type sentEntry struct {
-	Text string    `json:"text"`
-	At   time.Time `json:"at"`
+	Question string    `json:"question,omitempty"`
+	Text     string    `json:"text"`
+	At       time.Time `json:"at"`
 	// Receipt names the reply in the reply status file; empty when the reply
 	// command did not give one.
 	Receipt string `json:"receipt,omitempty"`

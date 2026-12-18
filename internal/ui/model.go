@@ -148,7 +148,7 @@ func New(opts Options) *Model {
 		for k, e := range readSent(m.sentFile)[m.path] {
 			// Expired marks are only dropped from the file on the next save.
 			if now().Sub(e.At) <= sentTTL {
-				m.replies[k] = replyState{state: stateSent, text: e.Text, at: e.At, receipt: e.Receipt}
+				m.replies[k] = replyState{state: stateSent, text: e.Text, at: e.At, receipt: e.Receipt, question: e.Question}
 			}
 		}
 	}
@@ -178,7 +178,8 @@ type replyState struct {
 	at  time.Time
 	err string
 	// receipt names the sent reply in the reply status file.
-	receipt string
+	receipt  string
+	question string
 	// prev is the sent or failed reply a pending one replaced, shown again
 	// if it is undone.
 	prev *replyState
@@ -265,16 +266,86 @@ func (m *Model) waitChange() tea.Cmd {
 	}
 }
 
-// visible is the items on screen, grouped by mark in display order.
-func (m *Model) visible() []actions.Item {
-	var out []actions.Item
+type row struct {
+	actions.Item
+	reference bool
+}
+
+// Navigation distinguishes the two positions, but replies and expansion share the item key.
+func (r row) position() string {
+	if r.reference {
+		return "🚧:" + r.Key()
+	}
+	return r.Key()
+}
+
+func blockerQuestion(it actions.Item) string {
+	if it.ID != "" && (it.Mark == actions.Urgent || it.Mark == actions.Week || it.Mark == actions.Later) && strings.HasPrefix(it.Title, "🚧 ") {
+		return it.Title
+	}
+	return ""
+}
+
+func (st replyState) previousQuestion(it actions.Item) bool {
+	if q := blockerQuestion(it); q != "" {
+		return st.question != q
+	}
+	return st.question != "" && strings.TrimPrefix(st.question, "🚧 ") != strings.TrimPrefix(it.Title, "🚧 ")
+}
+
+func (m *Model) visible() []row {
+	var items, refs []row
 	for _, it := range m.doc.Items {
 		if m.showDone || it.Mark.Open() {
-			out = append(out, it)
+			items = append(items, row{Item: it})
 		}
 	}
-	slices.SortStableFunc(out, func(a, b actions.Item) int { return int(a.Mark) - int(b.Mark) })
-	return out
+	slices.SortStableFunc(items, func(a, b row) int { return int(a.Mark) - int(b.Mark) })
+	for _, r := range items {
+		q := blockerQuestion(r.Item)
+		st := m.replies[r.Key()]
+		if q != "" && (st.state != stateSent || st.question != q) {
+			r.reference = true
+			refs = append(refs, r)
+		}
+	}
+	return append(refs, items...)
+}
+
+func (m *Model) preserveSelection() func() {
+	before := len(m.visible())
+	prev := m.selection()
+	return func() {
+		if len(m.visible()) == before {
+			return
+		}
+		m.restoreSelection(prev)
+		m.clampOffset()
+		m.ensureVisible()
+	}
+}
+
+func (m *Model) selection() row {
+	items := m.visible()
+	if m.cursor >= 0 && m.cursor < len(items) {
+		return items[m.cursor]
+	}
+	return row{}
+}
+
+func (m *Model) restoreSelection(prev row) {
+	items := m.visible()
+	fallback := min(m.cursor, max(len(items)-1, 0))
+	for i, r := range items {
+		if r.Key() == prev.Key() {
+			if r.reference == prev.reference {
+				m.cursor = i
+				return
+			}
+			fallback = i
+		}
+	}
+	m.cursor = fallback
 }
 
 func (m *Model) current() (actions.Item, bool) {
@@ -282,7 +353,7 @@ func (m *Model) current() (actions.Item, bool) {
 	if m.cursor < 0 || m.cursor >= len(items) {
 		return actions.Item{}, false
 	}
-	return items[m.cursor], true
+	return items[m.cursor].Item, true
 }
 
 func (m *Model) openCount() int {
@@ -376,10 +447,7 @@ func (m *Model) applyLoad(msg loadedMsg) {
 	if !msg.missing && strings.TrimSpace(msg.doc.Raw) == "" && m.doc.Parsed {
 		return
 	}
-	prevKey := ""
-	if it, ok := m.current(); ok {
-		prevKey = it.Key()
-	}
+	prev := m.selection()
 	anchorKey, anchorDelta := m.anchor()
 	m.gen++
 	m.loadErr, m.missing = nil, msg.missing
@@ -389,11 +457,7 @@ func (m *Model) applyLoad(msg loadedMsg) {
 	}
 	m.doc, m.modTime = msg.doc, msg.modTime
 	m.dropDoneMarks()
-	items := m.visible()
-	if i := slices.IndexFunc(items, func(it actions.Item) bool { return it.Key() == prevKey }); i >= 0 {
-		m.cursor = i
-	}
-	m.cursor = min(m.cursor, max(len(items)-1, 0))
+	m.restoreSelection(prev)
 	m.restoreAnchor(anchorKey, anchorDelta)
 }
 
@@ -573,11 +637,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		m.clampOffset()
 		m.ensureVisible()
 	case "a":
-		prev, _ := m.current()
 		m.showDone = !m.showDone
-		if i := slices.IndexFunc(m.visible(), func(it actions.Item) bool { return it.Key() == prev.Key() }); i >= 0 {
-			m.cursor = i
-		}
 		m.cursor = min(m.cursor, max(len(m.visible())-1, 0))
 		m.clampOffset()
 		m.ensureVisible()
@@ -642,7 +702,7 @@ func (m *Model) startReply() tea.Cmd {
 	m.input.Reset()
 	m.input.Prompt = "reply to " + it.ID + ": "
 	m.resizeInput()
-	if ok && st.state == stateFailed {
+	if ok && st.state == stateFailed && !st.previousQuestion(it) {
 		m.input.SetValue(st.text)
 	}
 	return m.input.Focus()
@@ -690,9 +750,11 @@ func (m *Model) handleInput(msg tea.KeyPressMsg) tea.Cmd {
 // queueReply holds the reply for replyDelay, so it can be undone, then sends
 // it.
 func (m *Model) queueReply(key, text string) tea.Cmd {
+	it, _ := m.current()
+	defer m.preserveSelection()()
 	m.replySeq++
 	seq := m.replySeq
-	st := replyState{state: statePending, text: text, seq: seq}
+	st := replyState{state: statePending, question: blockerQuestion(it), text: text, seq: seq}
 	if old, ok := m.replies[key]; ok && (old.state == stateSent || old.state == stateFailed) {
 		st.prev = &old
 	}
@@ -727,6 +789,7 @@ func (m *Model) finishReply(msg replyDoneMsg) {
 	if !ok || st.seq != msg.seq {
 		return
 	}
+	defer m.preserveSelection()()
 	m.gen++
 	if msg.err != nil {
 		st.state, st.err = stateFailed, msg.err.Error()
@@ -738,7 +801,7 @@ func (m *Model) finishReply(msg replyDoneMsg) {
 	m.replies[msg.key] = st
 	m.status = fmt.Sprintf("sent %q", msg.key+" "+st.text)
 	if m.sentFile != "" {
-		if err := saveSent(m.sentFile, m.path, msg.key, sentEntry{Text: st.text, At: st.at, Receipt: st.receipt}, st.at); err != nil {
+		if err := saveSent(m.sentFile, m.path, msg.key, sentEntry{Text: st.text, At: st.at, Receipt: st.receipt, Question: st.question}, st.at); err != nil {
 			m.status += " (could not save the mark: " + err.Error() + ")"
 		}
 	}
@@ -757,6 +820,7 @@ func (m *Model) undoReply() {
 		m.status = "no reply to undo"
 		return
 	}
+	defer m.preserveSelection()()
 	st := m.replies[key]
 	if st.prev != nil {
 		m.replies[key] = *st.prev
@@ -801,8 +865,15 @@ func (m *Model) findMatch(dir int, from bool) {
 	items := m.visible()
 	var hits []int
 	title := map[int]bool{}
+	referenced := map[string]bool{}
 	for i, it := range items {
-		if t, b := m.matches(it); t || b {
+		if referenced[it.ID] {
+			continue
+		}
+		if it.reference {
+			referenced[it.ID] = true
+		}
+		if t, b := m.matches(it.Item); t || b {
 			hits = append(hits, i)
 			title[i] = t
 		}
@@ -1061,27 +1132,42 @@ func (m *Model) renderLines() []line {
 		}
 		return out
 	}
+	items := m.visible()
+	counts := map[actions.Mark]int{}
+	refs := 0
+	for _, r := range items {
+		if r.reference {
+			refs++
+		} else {
+			counts[r.Mark]++
+		}
+	}
+	heading := func(label, key string) {
+		out = append(out, line{text: headStyle.Render(label + strings.Repeat("─", max(w-lipgloss.Width(label), 0))), item: -1, key: key, heading: true})
+	}
+	add := func(i int, r row) {
+		ls := m.itemLines(i, r, w)
+		for j := range ls {
+			ls[j].key = r.position()
+		}
+		out = append(out, ls...)
+	}
+	if refs > 0 {
+		heading(fmt.Sprintf("── 🚧 作業を止めている原因 %d ", refs), items[0].position())
+		for i, r := range items[:refs] {
+			add(i, r)
+		}
+	}
 	for _, p := range m.doc.Preface {
 		text(p, faint)
 	}
-	items := m.visible()
-	counts := map[actions.Mark]int{}
-	for _, it := range items {
-		counts[it.Mark]++
-	}
 	group := actions.Mark(-1)
-	for i, it := range items {
-		if it.Mark != group {
-			group = it.Mark
-			n := counts[group]
-			label := fmt.Sprintf("── %s %d ", group.Label(), n)
-			out = append(out, line{text: headStyle.Render(label + strings.Repeat("─", max(w-lipgloss.Width(label), 0))), item: -1, key: it.Key(), heading: true})
+	for i, r := range items[refs:] {
+		if r.Mark != group {
+			group = r.Mark
+			heading(fmt.Sprintf("── %s %d ", group.Label(), counts[group]), r.position())
 		}
-		ls := m.itemLines(i, it, w)
-		for j := range ls {
-			ls[j].key = it.Key()
-		}
-		out = append(out, ls...)
+		add(i+refs, r)
 	}
 	if len(items) == 0 {
 		text("(nothing to do)", faint)
@@ -1089,7 +1175,8 @@ func (m *Model) renderLines() []line {
 	return out
 }
 
-func (m *Model) itemLines(i int, it actions.Item, w int) []line {
+func (m *Model) itemLines(i int, r row, w int) []line {
+	it := r.Item
 	open := m.expanded[it.Key()]
 	isCur := i == m.cursor
 	hasBody := len(it.Body) > 0
@@ -1123,7 +1210,13 @@ func (m *Model) itemLines(i int, it actions.Item, w int) []line {
 		out = append(out, line{text: prefix + encodeTitle(l, it.ID, n == 0, base), item: i})
 	}
 	if st, ok := m.replies[it.Key()]; ok {
-		out = append(out, line{text: "  " + replyLine(st, m.events[st.receipt], w-2), item: i})
+		previous := st.previousQuestion(it)
+		if !previous || !r.reference {
+			if previous {
+				out = append(out, line{text: faint.Render(fit("  Reply to previous question", w)), item: i})
+			}
+			out = append(out, line{text: "  " + replyLine(st, m.events[st.receipt], w-2, previous), item: i})
+		}
 	}
 	if !open {
 		return out
@@ -1148,7 +1241,7 @@ var (
 	pendingStyle = lipgloss.NewStyle().Foreground(lipgloss.Yellow)
 )
 
-func replyLine(st replyState, events map[string]time.Time, w int) string {
+func replyLine(st replyState, events map[string]time.Time, w int, previous bool) string {
 	var s string
 	style := faint
 	switch st.state {
@@ -1164,7 +1257,10 @@ func replyLine(st replyState, events map[string]time.Time, w int) string {
 			}
 		}
 	case stateFailed:
-		s, style = fmt.Sprintf("↳ failed %q: %s (R to retry)", st.text, st.err), errStyle
+		s, style = fmt.Sprintf("↳ failed %q: %s", st.text, st.err), errStyle
+		if !previous {
+			s += " (R to retry)"
+		}
 	}
 	return style.Render(fit(s, w))
 }
